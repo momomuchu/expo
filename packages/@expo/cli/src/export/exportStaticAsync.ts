@@ -121,6 +121,7 @@ export async function getFilesToExportFromServerAsync(
     // EAS Hosting to recognize the `headers` and `redirects` configs
     const subsetServerManifest = {
       headers: serverManifest.headers,
+      pageHeaders: serverManifest.pageHeaders,
       redirects: serverManifest.redirects,
     };
     files.set('_expo/.routes.json', {

@@ -83,6 +83,14 @@ export interface RoutesManifest<TRegex = RegExp | string> {
    */
   headers?: Record<string, string | string[]>;
   /**
+   * Headers to be applied to path-specific responses from the server.
+   */
+  pageHeaders?: {
+    namedRegex: TRegex;
+    routeKeys?: Record<string, string>;
+    headers: Record<string, string | string[]>;
+  }[];
+  /**
    * Routes that are matched after HTML routes and invoke WinterCG-compliant functions.
    */
   apiRoutes: RouteInfo<TRegex>[];
