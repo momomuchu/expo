@@ -14,10 +14,22 @@ public struct JavaScriptPromise: JavaScriptType, ~Copyable {
   private var object: JavaScriptObject
   private let deferredPromise = DeferredPromise()
 
-  // Create refs for resolve and reject functions.
-  // They will be set in the Promise setup function.
-  private let resolveFunction = JavaScriptValue.Ref()
-  private let rejectFunction = JavaScriptValue.Ref()
+  /// Owns the resolve/reject functions of a deferred promise. It's a reference type so it can be
+  /// registered with the runtime's ``LongLivedObjectCollection``, which keeps this JSI state alive
+  /// from creation until the promise settles (``resolve(_:)``/``reject(_:)`` remove it) or the
+  /// runtime tears down (``allowRelease()`` drops it). The functions are set in the Promise setup.
+  @JavaScriptActor
+  private final class SettleState: LongLivedObject {
+    let resolveFunction = JavaScriptValue.Ref()
+    let rejectFunction = JavaScriptValue.Ref()
+
+    func allowRelease() {
+      resolveFunction.release()
+      rejectFunction.release()
+    }
+  }
+
+  private let settleState = SettleState()
 
   /// Initializes a promise from the existing object. The promise may already be settled.
   /// It cannot be resolved/rejected from the outside, i.e. `resolve` and `reject` functions are no-op.
@@ -37,9 +49,9 @@ public struct JavaScriptPromise: JavaScriptType, ~Copyable {
     self.object = runtime.createObject()
 
     // Create function that is the promise setup. It is called immediately on `callAsConstructor`.
-    let setup = runtime.createFunction { [weak resolveFunction, weak rejectFunction] this, arguments in
-      resolveFunction?.reset(arguments[0])
-      rejectFunction?.reset(arguments[1])
+    let setup = runtime.createFunction { [weak settleState] this, arguments in
+      settleState?.resolveFunction.reset(arguments[0])
+      settleState?.rejectFunction.reset(arguments[1])
       return .undefined
     }
 
@@ -50,6 +62,9 @@ public struct JavaScriptPromise: JavaScriptType, ~Copyable {
       .callAsConstructor(setup.asValue())
       .getObject()
 
+    // Keep the settle state alive until the promise settles or the runtime tears down.
+    runtime.longLivedObjects.add(settleState)
+
     try setUpCallbacks()
   }
 
@@ -59,7 +74,7 @@ public struct JavaScriptPromise: JavaScriptType, ~Copyable {
   }
 
   public var isDeferred: Bool {
-    return !resolveFunction.isEmpty && !rejectFunction.isEmpty
+    return !settleState.resolveFunction.isEmpty && !settleState.rejectFunction.isEmpty
   }
 
   @JavaScriptActor
@@ -77,17 +92,18 @@ public struct JavaScriptPromise: JavaScriptType, ~Copyable {
     }
 
     // `resolve` is not isolated, so make sure to jump to JS thread.
-    runtime.schedule(priority: .immediate) { [resolveFunction, rejectFunction] in
+    runtime.schedule(priority: .immediate) { [settleState] in
       // If the promise is already settled, do nothing.
-      guard let resolver = resolveFunction.take() else {
+      guard let resolver = settleState.resolveFunction.take() else {
         return
       }
       // Call the actual resolver given in the Promise setup.
       // This will also call `deferredPromise.resolve` in the `then` handler.
       _ = try! resolver.getFunction().call(arguments: value)
 
-      // Release the rejecter, we cannot call it anymore.
-      rejectFunction.release()
+      // Release the rejecter, we cannot call it anymore, and deregister the now-settled state.
+      settleState.rejectFunction.release()
+      runtime.longLivedObjects.remove(settleState)
     }
   }
 
@@ -97,9 +113,9 @@ public struct JavaScriptPromise: JavaScriptType, ~Copyable {
     }
 
     // `reject` is not isolated, so make sure to jump to JS thread.
-    runtime.schedule(priority: .immediate) { [resolveFunction, rejectFunction] in
+    runtime.schedule(priority: .immediate) { [settleState] in
       // If the promise is already settled, do nothing.
-      guard let rejecter = rejectFunction.take() else {
+      guard let rejecter = settleState.rejectFunction.take() else {
         return
       }
       // Convert the error to its JavaScript representation. This preserves an existing
@@ -112,8 +128,9 @@ public struct JavaScriptPromise: JavaScriptType, ~Copyable {
       // This will also call `deferredPromise.reject` in the `then` handler.
       _ = try! rejecter.getFunction().call(arguments: errorValue)
 
-      // Release the resolver, we cannot call it anymore.
-      resolveFunction.release()
+      // Release the resolver, we cannot call it anymore, and deregister the now-settled state.
+      settleState.resolveFunction.release()
+      runtime.longLivedObjects.remove(settleState)
     }
   }
 
